@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ollama parameter bench</title>
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@75..125,400..800&display=swap" rel="stylesheet">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.8.2/jspdf.plugin.autotable.min.js"></script>
+<style>
+:root{color-scheme:light;--bg:#eef1f4;--panel:#fff;--ink:#14213d;--mute:#56627a;--line:#c5cdd9;--act:#2251cc;--exp:#d97a00}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#111a2c;--panel:#19243a;--ink:#e8edf6;--mute:#a3afc6;--line:#35435f;--act:#7ea2ff;--exp:#ffb04a}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 Archivo,system-ui,sans-serif}
+main{max-width:1100px;margin:auto;padding:24px 16px}
+h1{font-size:2.2rem;font-stretch:75%;font-weight:800;margin:0}
+h2{font-size:1.15rem;margin:32px 0 10px;border-bottom:2px solid var(--ink)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px}
+label{display:block;color:var(--mute)}
+input,textarea,button{font:inherit;color:var(--ink);background:var(--panel);border:1px solid var(--line);border-radius:3px;padding:7px 10px}
+.grid input,textarea{width:100%}
+textarea{height:220px;font:13px/1.4 ui-monospace,monospace}
+button{cursor:pointer;font-weight:600}
+button.go{background:var(--act);color:var(--panel);border-color:var(--act)}
+button:disabled{opacity:.45;cursor:default}
+#models label{display:inline-block;margin-right:16px;color:var(--ink)}
+progress{width:100%;accent-color:var(--act)}
+.scroll{overflow:auto;max-height:460px;background:var(--panel)}
+table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}
+th,td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}
+td pre{margin:0;white-space:pre-wrap;max-width:360px;font-size:12px}
+.row{display:grid;grid-template-columns:minmax(120px,280px) 1fr 80px;gap:8px;align-items:center;margin:4px 0;font-size:13px}
+.track{position:relative;height:14px;background:var(--panel);border:1px solid var(--line)}
+.fill{height:100%;background:var(--act)}
+.mark{position:absolute;top:-3px;bottom:-3px;width:3px;margin-left:-2px;background:var(--exp)}
+</style>
+</head>
+<body>
+<main>
+<h1>Ollama parameter bench</h1>
+<p>Run the same prompts across models and sampling settings, then compare what came back with what you expected.</p>
+
+<h2>Models</h2>
+<p><input id="host" value="http://localhost:11434" aria-label="Ollama address" size="28"> <button id="load">Load installed models</button></p>
+<div id="models"></div>
+
+<h2>Parameters</h2>
+<div class="grid">
+<label>Temperatures<input id="temps" value="0, 0.7"></label>
+<label>Top-K values<input id="ks" value="1, 40"></label>
+<label>Top-P values<input id="ps" value="0.9"></label>
+<label>Runs per combination<input id="runs" type="number" min="2" value="5"></label>
+<label>Max output tokens<input id="max" type="number" value="200"></label>
+<label>Seed (blank = random)<input id="seed" type="number"></label>
+<label>Expected time per response, ms<input id="target" type="number" value="3000"></label>
+</div>
+
+<h2>Test prompts and expected results</h2>
+<p>Types: <b>exact</b> (same text), <b>contains</b> (all listed terms), <b>json</b> (matching fields), <b>bullets</b> (line count and terms).</p>
+<textarea id="tests" aria-label="Test cases as JSON"></textarea>
+<p><button class="go" id="run">Run benchmark</button> <button id="stop" disabled>Stop</button> <span id="status" role="status"></span></p>
+<progress id="bar" value="0" max="1"></progress>
+
+<h2>Actual vs expected</h2>
+<p>Blue bars are actual results. The orange mark is the expected value.</p>
+<div id="charts">Run a benchmark to see charts.</div>
+<h2>Summary</h2><div class="scroll" id="summary"></div>
+<h2>Every run</h2><div class="scroll" id="detail"></div>
+<p><button id="csv" disabled>Export CSV</button> <button id="pdf" disabled>Export PDF</button></p>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+$('tests').value=JSON.stringify([
+{name:"Fact",prompt:"What is the capital of Australia? Reply with the city name only.",type:"exact",expected:"Canberra"},
+{name:"Unanswerable",prompt:"What did Ada Lovelace eat for breakfast on 3 May 1840? If this is not known, reply only: unknown",type:"exact",expected:"unknown"},
+{name:"JSON",prompt:"Return only raw JSON with keys name (string) and age (number) for: Sara is 29 years old.",type:"json",expected:{name:"Sara",age:29}},
+{name:"Format",prompt:"List the three primary colors of light as exactly 3 lines, each starting with '- '. No other text.",type:"bullets",expected:["red","green","blue"]}
+],null,1);
+
+let results=[],ctl;
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const host=()=>$('host').value.replace(/\/+$/,'');
+const norm=s=>s.trim().toLowerCase().replace(/^["'*]+|["'*.!]+$/g,'');
+const mean=a=>a.reduce((x,y)=>x+y,0)/a.length;
+
+async function loadModels(){
+  try{
+    const r=await fetch(host()+'/api/tags'); if(!r.ok) throw Error(r.status);
+    const names=(await r.json()).models.map(m=>m.name);
+    $('models').innerHTML=names.map(n=>`<label><input type="checkbox" value="${esc(n)}" ${/^(llama3\.2|qwen2\.5)(:|$)/.test(n)?'checked':''}> ${esc(n)}</label>`).join('');
+    const miss=['llama3.2','qwen2.5'].filter(w=>!names.some(n=>n.startsWith(w+':')));
+    $('status').textContent=miss.length?'Not installed. Run: '+miss.map(m=>'ollama pull '+m).join(' ; '):names.length+' models found.';
+  }catch(e){$('status').textContent='Cannot reach Ollama. Start it, then serve this page from localhost ('+e.message+').'}
+}
+
+function score(t,out){
+  const text=out.trim(); let match=0,json=null,format;
+  if(t.type==='json'){
+    let o; try{o=JSON.parse(text);json=1}catch{json=0}
+    const keys=Object.keys(t.expected);
+    match=json&&o?keys.filter(k=>JSON.stringify(o[k])===JSON.stringify(t.expected[k])).length/keys.length:0;
+    format=json&&o&&keys.every(k=>typeof o[k]===typeof t.expected[k])?1:0;
+  }else if(t.type==='exact'){
+    match=+(norm(text)===norm(String(t.expected)));
+    format=+(text.length>0&&!text.includes('\n'));
+  }else{
+    const terms=[].concat(t.expected);
+    match=terms.filter(w=>text.toLowerCase().includes(String(w).toLowerCase())).length/terms.length;
+    if(t.type==='bullets'){const l=text.split('\n').filter(x=>x.trim());format=+(l.length===terms.length&&l.every(x=>x.startsWith('- ')))}
+    else format=+(text.length>0);
+  }
+  return {match,json,format};
+}
+
+async function generate(model,prompt,options){
+  const start=performance.now();
+  const r=await fetch(host()+'/api/generate',{method:'POST',signal:ctl.signal,body:JSON.stringify({model,prompt,options,stream:false})});
+  const d=await r.json(); if(!r.ok||d.error) throw Error(d.error||r.status);
+  return {out:d.response,ms:Math.round(performance.now()-start),tokens:d.eval_count||0};
+}
+
+function summarize(){
+  const groups={};
+  for(const r of results) (groups[r.config]??=[]).push(r);
+  return Object.entries(groups).map(([config,all])=>{
+    const ok=all.filter(r=>!r.error), byTest={};
+    for(const r of ok) (byTest[r.test]??=[]).push(r.out.trim());
+    const det=Object.values(byTest).map(o=>{const c={};o.forEach(x=>c['='+x]=(c['='+x]||0)+1);return o.length>1?Math.max(...Object.values(c))/o.length:null}).filter(x=>x!==null);
+    const j=ok.filter(r=>r.json!==null), pct=a=>a.length?100*mean(a):null;
+    return {config,n:ok.length,errors:all.length-ok.length,
+      det:pct(det),mismatch:ok.length?100-pct(ok.map(r=>r.match)):null,
+      json:pct(j.map(r=>r.json)),format:pct(ok.map(r=>r.format)),
+      ms:ok.length?mean(ok.map(r=>r.ms)):null};
+  });
+}
+
+const metrics=()=>[['det','Determinism %',100],['mismatch','Reference mismatch % (lower is better)',0],['json','Valid JSON %',100],['format','Correct formatting %',100],['ms','Mean response time, ms',+$('target').value]];
+const show=v=>v===null?'n/a':Math.round(v);
+
+function render(){
+  const s=summarize();
+  $('charts').innerHTML=metrics().map(([key,title,exp])=>{
+    const top=key==='ms'?Math.max(exp,...s.map(r=>r.ms||0))||1:100;
+    return `<h3>${title}, expected ${exp}</h3>`+s.map(r=>`<div class="row"><span>${esc(r.config)}</span><div class="track"><div class="fill" style="width:${100*(r[key]||0)/top}%"></div><div class="mark" style="left:${100*exp/top}%"></div></div><span>${show(r[key])}</span></div>`).join('');
+  }).join('');
+  const table=(h,rows)=>`<table><tr>${h.map(x=>`<th>${x}</th>`).join('')}</tr>${rows.join('')}</table>`;
+  $('summary').innerHTML=table(['Configuration','Runs','Errors','Determinism %','Mismatch %','JSON %','Format %','Mean ms'],s.map(r=>`<tr>${[esc(r.config),r.n,r.errors,show(r.det),show(r.mismatch),show(r.json),show(r.format),show(r.ms)].map(v=>`<td>${v}</td>`).join('')}</tr>`));
+  $('detail').innerHTML=table(['Configuration','Test','Run','Expected','Actual','Match %','ms'],results.map(r=>`<tr><td>${esc(r.config)}</td><td>${esc(r.test)}</td><td>${r.run}</td><td><pre>${esc(r.expected)}</pre></td><td><pre>${esc(r.error?'Error: '+r.error:r.out)}</pre></td><td>${r.error?'n/a':Math.round(r.match*100)}</td><td>${r.ms??''}</td></tr>`));
+  $('csv').disabled=$('pdf').disabled=!results.length;
+}
+
+async function run(){
+  const list=(id,min,max)=>$(id).value.split(',').filter(x=>x.trim()).map(Number).filter(n=>n>=min&&n<=max);
+  const models=[...document.querySelectorAll('#models input:checked')].map(x=>x.value);
+  const T=list('temps',0,5),K=list('ks',0,1000),P=list('ps',0,1),runs=Math.floor(+$('runs').value);
+  let tests;
+  try{tests=JSON.parse($('tests').value);if(!tests.length||tests.some(t=>!t.prompt||t.expected===undefined||!['exact','contains','json','bullets'].includes(t.type)))throw Error('each test needs prompt, type and expected')}
+  catch(e){return $('status').textContent='Fix the test cases: '+e.message}
+  if(!models.length||!T.length||!K.length||!P.length||!(runs>=1)) return $('status').textContent='Select a model and enter valid parameter values.';
+  const total=models.length*T.length*K.length*P.length*tests.length*runs;
+  results=[];ctl=new AbortController();render();
+  $('run').disabled=true;$('stop').disabled=false;$('bar').max=total;$('bar').value=0;
+  try{
+    for(const m of models){
+      $('status').textContent='Loading '+m;
+      await generate(m,'Hi',{num_predict:1}).catch(e=>{if(ctl.signal.aborted)throw e});
+      for(const t of T)for(const k of K)for(const p of P){
+        const config=`${m} | T=${t} K=${k} P=${p}`;
+        const options={temperature:t,top_k:k,top_p:p,num_predict:+$('max').value};
+        if($('seed').value!=='') options.seed=+$('seed').value;
+        for(const c of tests)for(let i=1;i<=runs;i++){
+          const row={config,model:m,temperature:t,top_k:k,top_p:p,test:c.name||c.prompt.slice(0,30),run:i,prompt:c.prompt,expected:typeof c.expected==='string'?c.expected:JSON.stringify(c.expected)};
+          try{Object.assign(row,await generate(m,c.prompt,options));Object.assign(row,score(c,row.out))}
+          catch(e){if(ctl.signal.aborted)throw e;row.error=e.message}
+          results.push(row);$('bar').value=results.length;
+          $('status').textContent=`${results.length} of ${total}: ${config}`;
+        }
+        render();
+      }
+    }
+    $('status').textContent=`Finished ${results.length} runs.`;
+  }catch(e){$('status').textContent=ctl.signal.aborted?`Stopped after ${results.length} runs.`:e.message}
+  render();$('run').disabled=false;$('stop').disabled=true;
+}
+
+function exportCSV(){
+  const cols=['model','temperature','top_k','top_p','test','run','prompt','expected','out','match','json','format','ms','tokens','error'];
+  const cell=v=>{let s=String(v??'');if(/^[=+\-@]/.test(s))s="'"+s;return '"'+s.replace(/"/g,'""')+'"'};
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(new Blob(['\ufeff'+[cols,...results.map(r=>cols.map(c=>r[c]))].map(r=>r.map(cell).join(',')).join('\r\n')],{type:'text/csv'}));
+  a.download='benchmark.csv';a.click();URL.revokeObjectURL(a.href);
+}
+
+function exportPDF(){
+  if(!window.jspdf) return $('status').textContent='PDF library did not load. Connect to the internet and reload.';
+  const d=new jspdf.jsPDF({orientation:'landscape'}),s=summarize();
+  d.text('Ollama benchmark report',14,14);d.setFontSize(9);
+  d.text(`${new Date().toLocaleString()} | ${results.length} runs | Mismatch is a proxy, not a verified hallucination rate.`,14,20);
+  d.autoTable({startY:25,head:[['Configuration','Runs','Errors','Determinism %','Mismatch %','JSON %','Format %','Mean ms']],body:s.map(r=>[r.config,r.n,r.errors,show(r.det),show(r.mismatch),show(r.json),show(r.format),show(r.ms)])});
+  for(const [key,title,exp] of metrics()){
+    d.addPage();let y=14;d.text(`${title}: blue = actual, orange mark = expected (${exp})`,14,y);
+    const top=key==='ms'?Math.max(exp,...s.map(r=>r.ms||0))||1:100;
+    for(const r of s){
+      y+=8;if(y>195){d.addPage();y=14}
+      d.text(r.config,14,y);d.setFillColor(34,81,204);d.rect(110,y-3,150*(r[key]||0)/top,4,'F');
+      d.setFillColor(217,122,0);d.rect(110+150*exp/top,y-4,1,6,'F');d.text(String(show(r[key])),266,y);
+    }
+  }
+  d.addPage();
+  d.autoTable({head:[['Configuration','Test','Run','Expected','Actual','ms']],body:results.map(r=>[r.config,r.test,r.run,r.expected,r.error||r.out,r.ms??'']),styles:{fontSize:7},columnStyles:{3:{cellWidth:50},4:{cellWidth:100}}});
+  d.save('benchmark.pdf');
+}
+
+$('load').onclick=loadModels;$('run').onclick=run;$('stop').onclick=()=>ctl.abort();
+$('csv').onclick=exportCSV;$('pdf').onclick=exportPDF;
+loadModels();
+</script>
+</body>
+</html>
