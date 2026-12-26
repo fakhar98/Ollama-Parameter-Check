@@ -1,5 +1,4 @@
 # Ollama-Parameter-Check
-# Ollama-Parameter-Check
 
 A web-based benchmarking tool designed to evaluate how different Ollama models respond to changes in sampling parameters, including **Temperature, Top-K, and Top-P**.
 
